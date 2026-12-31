@@ -1,7 +1,7 @@
 """Gera dados/moveis.bin: trechos onde pode haver radar movel (portatil) + radares fixos do DER-SP que faltam no Pardal.
 Uso: python ferramentas/moveis/gerar.py [pasta das fontes ja baixadas]     (sem pasta: baixa tudo para dados/fontes)
 Fontes: DER-SP (lista de radares), Artesp (marcos de km), Cetesb (malha estadual), PRF/DNIT e SIE-SC via Pardal, OpenStreetMap.
-Formato (little-endian): "MOV1", u32 zonas, u32 segmentos, u32 fixos, u32 data; zonas {u8 limite, u8 sentido(1=so o do tracado), u16 0};
+Formato (little-endian): "MOV1", u32 zonas, u32 segmentos, u32 fixos, u32 data; zonas {u8 limite, u8 sentido(1=so o do tracado), u16 classe};
 segmentos {i32 lat, i32 lon, i16 dlat, i16 dlon, u16 zona, u16 0} por latitude; fixos no formato de radares.bin; no fim, u32 crc32 de tudo."""
 import csv, os, struct, sys, time, urllib.error, urllib.parse, urllib.request, zlib
 sys.path.insert(0, os.path.dirname(__file__))
@@ -77,8 +77,11 @@ def simplifica(P, tol):
 
 ORD = {'Norte': 'N', 'Sul': 'S', 'Leste': 'L', 'Oeste': 'O'}
 zonas, segs, rel = [], [], C.Counter()
-def zona(P, limite, sentido):
-    P = simplifica(P, 8); z = len(zonas); zonas.append((limite, sentido))
+def zona(P, limite, sentido, km):
+    # classe 0: ate 3 km, avisa o trecho todo; 1: ate 6 km, so um aviso curto na entrada;
+    # 2: a lista cobre a estrada quase inteira (ex.: Expresso Sul, 10,5 km) e nao ajuda: sem aviso, so informa o limite
+    classe = 0 if km <= 3.05 else 1 if km <= 6.05 else 2; rel[f'classe {classe}'] += 1
+    P = simplifica(P, 8); z = len(zonas); zonas.append((limite, sentido, classe))
     for a, b in zip(P, P[1:]):
         n = max(1, math.ceil(max(abs(b[0] - a[0]), abs(b[1] - a[1])) / .01))
         for i in range(n):
@@ -103,14 +106,14 @@ for r in R:
     if len(P) < 2 or sum(dist(u, v) for u, v in zip(P, P[1:])) > ((b0 - a0) * 1.6 + .6) * 1000: rel['DER sem posicao confiavel'] += 1; continue
     # O sentido escrito pelo DER esta invertido em ~10% dos radares conferidos: fora das pistas tracadas, avisa nos dois
     s = (1 if o == 'S' else -1) if rod in PISTA and o else 0
-    zona(P if s >= 0 else P[::-1], limite(r), int(s != 0)); rel['DER ' + como] += 1; rel['DER com sentido'] += s != 0
+    zona(P if s >= 0 else P[::-1], limite(r), int(s != 0), b - a); rel['DER ' + como] += 1; rel['DER com sentido'] += s != 0
 
 for u in UFS:
     if not os.path.exists(arq(f'p_{u}.csv')): continue
     for r in csv.DictReader(open(arq(f'p_{u}.csv'), encoding='utf-8')):
         if r['road'].startswith('BR') and int(r['speed_fines_12m'] or 0) == 0: rel['PRF sem multa em 12 meses (fora)'] += 1; continue
         P = [tuple(map(float, x.split()))[::-1] for x in r['wkt'][r['wkt'].index('(') + 1:-1].split(',')]
-        zona(P, 0, 0); rel['PRF' if r['road'].startswith('BR') else 'SC estadual'] += 1
+        zona(P, 0, 0, abs(float(r['km_to']) - float(r['km_from']))); rel['PRF' if r['road'].startswith('BR') else 'SC estadual'] += 1
 
 # fixos do DER ausentes no Pardal; so entram se a coordenada concordar com o km
 G = C.defaultdict(list)
@@ -132,7 +135,7 @@ antes = struct.unpack_from('<I', open(destino, 'rb').read(8), 4)[0] if os.path.e
 # Nunca trocar uma lista boa por fontes incompletas
 if der < 1500 or rel['PRF'] < 600 or rel['DER pista'] < 20 or len(zonas) < .8 * antes: sys.exit(f'fontes incompletas (DER {der}, PRF {rel["PRF"]}, pistas {rel["DER pista"]}): lista mantida')
 b = b'MOV1' + struct.pack('<4I', len(zonas), len(segs), len(extra), int(os.path.getmtime(arq('der.xml'))))
-b += b''.join(struct.pack('<BBH', l, s, 0) for l, s in zonas) + b''.join(struct.pack('<iihhHH', *s, 0) for s in segs) + b''.join(struct.pack('<iiBBh', *e) for e in extra)
+b += b''.join(struct.pack('<BBH', *z) for z in zonas) + b''.join(struct.pack('<iihhHH', *s, 0) for s in segs) + b''.join(struct.pack('<iiBBh', *e) for e in extra)
 b += struct.pack('<I', zlib.crc32(b))
 open(destino, 'wb').write(b)
 for k, v in sorted(rel.items()): print(f'{v:6} {k}')
